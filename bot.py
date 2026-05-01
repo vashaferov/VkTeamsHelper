@@ -38,11 +38,10 @@ HASHTAGS_FILE = "hashtags.json"
 
 # ===== ПРОВЕРКА ФАЙЛОВ ПРИ СТАРТЕ =====
 if not os.path.exists(ADMINS_FILE):
-    raise FileNotFoundError(f"Файл администраторов {ADMINS_FILE} не найден. Создайте его со списком ID.")
+    raise FileNotFoundError(f"Файл администраторов {ADMINS_FILE} не найден.")
 if not os.path.exists(HASHTAGS_FILE):
-    raise FileNotFoundError(f"Файл хештегов {HASHTAGS_FILE} не найден. Создайте его с привязками.")
+    raise FileNotFoundError(f"Файл хештегов {HASHTAGS_FILE} не найден.")
 
-# ===== ВРЕМЯ ПОСЛЕДНЕГО ИЗМЕНЕНИЯ ФАЙЛОВ (для hot-reload) =====
 last_admins_mtime = os.path.getmtime(ADMINS_FILE)
 last_hashtags_mtime = os.path.getmtime(HASHTAGS_FILE)
 last_check_time = time.time()
@@ -59,7 +58,6 @@ def save_admins(admin_list):
         json.dump(admin_list, f, ensure_ascii=False, indent=2)
 
 ADMIN_IDS = load_admins()
-logger.debug("Текущий список администраторов: %s", ADMIN_IDS)
 
 # ===== РАБОТА С ХЕШТЕГАМИ =====
 def load_hashtags():
@@ -83,7 +81,6 @@ def notify_admin(message):
                 random_id=get_random_id(),
                 message=message
             )
-            logger.info("Уведомление отправлено администратору %s", ADMIN_IDS[0])
         except Exception as e:
             logger.error("Не удалось отправить уведомление админу: %s", e)
 
@@ -98,11 +95,11 @@ def send_message(peer_id, text, reply_to=None):
         if reply_to:
             kwargs["reply_to"] = reply_to
         vk.messages.send(**kwargs)
-        logger.info("Сообщение отправлено (reply_to=%s): %s", reply_to, text[:80])
+        logger.info("Отправлено в %s: %s", peer_id, text[:100])
     except Exception as e:
-        logger.error("Ошибка при отправке сообщения в чат %s: %s", peer_id, e, exc_info=True)
+        logger.error("Ошибка при отправке: %s", e, exc_info=True)
 
-# ===== ВСПОМОГАТЕЛЬНАЯ: ФОРМИРОВАНИЕ УПОМИНАНИЯ =====
+# ===== ФОРМИРОВАНИЕ УПОМИНАНИЯ =====
 def format_mention(user):
     uid = str(user["id"])
     name = user["name"]
@@ -111,11 +108,13 @@ def format_mention(user):
     else:
         return f"@{uid} ({name})"
 
-# ===== КОМАНДЫ ДЛЯ ЛИЧНЫХ СООБЩЕНИЙ (только админы) =====
+# ===== КОМАНДЫ (только в ЛС, только админы) =====
 def handle_admin_commands(from_id, peer_id, text, message_id):
     if from_id not in ADMIN_IDS:
-        logger.info("Попытка команды от неадмина (id=%s): %s", from_id, text[:50])
+        logger.info("Отказ в команде: пользователь id=%s не админ", from_id)
         return False
+
+    logger.debug("Обрабатываю команду от %s: %s", from_id, text.strip())
 
     # /reload
     if text.strip().lower() == "/reload":
@@ -123,8 +122,27 @@ def handle_admin_commands(from_id, peer_id, text, message_id):
         send_message(peer_id, "✅ Конфигурация перезагружена.")
         return True
 
+    # /update старый_ID новый_ID
+    update_match = re.match(r'^/update\s+(?P<old>[a-zA-Z0-9_.]{5,32})\s+(?P<new>[a-zA-Z0-9_.]{5,32})\s*$', text)
+    if update_match:
+        old_id = update_match.group("old")
+        new_id = update_match.group("new")
+        updated_count = 0
+        for tag, users in hashtags.items():
+            for user in users:
+                if str(user["id"]) == old_id:
+                    user["id"] = new_id
+                    updated_count += 1
+        if updated_count > 0:
+            save_hashtags(hashtags)
+            logger.info("Админ %s обновил ID %s -> %s в %d хештегах", from_id, old_id, new_id, updated_count)
+            send_message(peer_id, f"✅ ID обновлён: {old_id} → {new_id} (затронуто {updated_count} хештегов)")
+        else:
+            send_message(peer_id, f"ℹ️ Пользователь с ID {old_id} не найден ни в одном хештеге")
+        return True
+
     # /list #тег
-    list_match = re.match(r'/list\s+(#\w+)', text, re.IGNORECASE)
+    list_match = re.match(r'^/list\s+(#\w+)\s*$', text, re.IGNORECASE)
     if list_match:
         tag = list_match.group(1).lower()
         if tag in hashtags and hashtags[tag]:
@@ -135,68 +153,63 @@ def handle_admin_commands(from_id, peer_id, text, message_id):
         send_message(peer_id, response)
         return True
 
-    # /add и /remove (ID может быть числом или screen_name: буквы, цифры, подчёркивание, точка)
-    cmd_match = re.match(r'/(add|remove)\s+(#\w+)\s+([a-zA-Z0-9_.]{5,32})\s*(.*)', text, re.IGNORECASE)
-    if not cmd_match:
-        return False
+    # /add или /remove
+    cmd_match = re.match(r'^/(add|remove)\s+(#\w+)\s+([a-zA-Z0-9_.]{5,32})\s*(.*)', text, re.IGNORECASE)
+    if cmd_match:
+        action = cmd_match.group(1).lower()
+        tag = cmd_match.group(2).lower()
+        user_id = cmd_match.group(3).strip()
+        user_name = cmd_match.group(4).strip()
 
-    action = cmd_match.group(1).lower()
-    tag = cmd_match.group(2).lower()
-    user_id = cmd_match.group(3).strip()
-    user_name = cmd_match.group(4).strip()
-
-    logger.debug("Команда от админа %s: %s %s id=%s имя='%s'", from_id, action, tag, user_id, user_name)
-
-    if action == "add":
-        if not user_name:
-            send_message(peer_id, "❌ Для добавления укажите имя после ID. Пример: /add #ок username Иван Петров")
-            return True
-        if tag not in hashtags:
-            hashtags[tag] = []
-        # Проверяем, нет ли уже такого ID (сравниваем как строки)
-        if any(str(u["id"]) == user_id for u in hashtags[tag]):
-            send_message(peer_id, f"ℹ️ Пользователь с ID {user_id} уже в списке {tag}")
-            return True
-        hashtags[tag].append({"id": user_id, "name": user_name})
-        save_hashtags(hashtags)
-        logger.info("Админ %s добавил в %s: %s (id=%s)", from_id, tag, user_name, user_id)
-        send_message(peer_id, f"✅ Добавлен в {tag}: {user_name} ({user_id})")
-        return True
-
-    if action == "remove":
-        if tag not in hashtags:
-            send_message(peer_id, f"❌ Хештег {tag} не найден")
-            return True
-        before = len(hashtags[tag])
-        hashtags[tag] = [u for u in hashtags[tag] if str(u["id"]) != user_id]
-        if len(hashtags[tag]) < before:
+        if action == "add":
+            if not user_name:
+                send_message(peer_id, "❌ Укажите имя. Пример: /add #ок username Иван Петров")
+                return True
+            if tag not in hashtags:
+                hashtags[tag] = []
+            if any(str(u["id"]) == user_id for u in hashtags[tag]):
+                send_message(peer_id, f"ℹ️ Пользователь с ID {user_id} уже в {tag}")
+                return True
+            hashtags[tag].append({"id": user_id, "name": user_name})
             save_hashtags(hashtags)
-            logger.info("Админ %s удалил из %s пользователя с ID %s", from_id, tag, user_id)
-            send_message(peer_id, f"🗑 Удалён из {tag} пользователь с ID {user_id}")
-        else:
-            send_message(peer_id, f"ℹ️ Пользователь с ID {user_id} не найден в {tag}")
-        return True
+            logger.info("Админ %s добавил в %s: %s (id=%s)", from_id, tag, user_name, user_id)
+            send_message(peer_id, f"✅ Добавлен в {tag}: {user_name} ({user_id})")
+            return True
 
-    return False
+        if action == "remove":
+            if tag not in hashtags:
+                send_message(peer_id, f"❌ Хештег {tag} не найден")
+                return True
+            before = len(hashtags[tag])
+            hashtags[tag] = [u for u in hashtags[tag] if str(u["id"]) != user_id]
+            if len(hashtags[tag]) < before:
+                save_hashtags(hashtags)
+                logger.info("Админ %s удалил из %s пользователя с ID %s", from_id, tag, user_id)
+                send_message(peer_id, f"🗑 Удалён из {tag} пользователь с ID {user_id}")
+            else:
+                send_message(peer_id, f"ℹ️ Пользователь с ID {user_id} не найден в {tag}")
+            return True
 
-# ===== ГОРЯЧАЯ ПЕРЕЗАГРУЗКА КОНФИГУРАЦИИ =====
+    # Если команда не распознана
+    logger.info("Неизвестная команда от %s: %s", from_id, text.strip())
+    send_message(peer_id, "⚠️ Неизвестная команда. Доступные: /add, /remove, /list, /update, /reload")
+    return True   # всё равно считаем обработанным, чтобы не отвечать повторно
+
+# ===== ГОРЯЧАЯ ПЕРЕЗАГРУЗКА =====
 def reload_configs():
     global ADMIN_IDS, hashtags, last_admins_mtime, last_hashtags_mtime
-    logger.info("Запущена перезагрузка конфигурации...")
+    logger.info("Перезагрузка конфигурации...")
     try:
         new_admins = load_admins()
         new_hashtags = load_hashtags()
         ADMIN_IDS[:] = new_admins
         hashtags.clear()
         hashtags.update(new_hashtags)
-        if os.path.exists(ADMINS_FILE):
-            last_admins_mtime = os.path.getmtime(ADMINS_FILE)
-        if os.path.exists(HASHTAGS_FILE):
-            last_hashtags_mtime = os.path.getmtime(HASHTAGS_FILE)
-        logger.info("Конфигурация обновлена. Админов: %d, Хештегов: %d", len(ADMIN_IDS), len(hashtags))
+        last_admins_mtime = os.path.getmtime(ADMINS_FILE)
+        last_hashtags_mtime = os.path.getmtime(HASHTAGS_FILE)
+        logger.info("Готово. Админов: %d, хештегов: %d", len(ADMIN_IDS), len(hashtags))
     except Exception as e:
         logger.error("Ошибка перезагрузки: %s", e, exc_info=True)
-        raise
 
 def check_and_reload_configs():
     global last_admins_mtime, last_hashtags_mtime, last_check_time
@@ -204,19 +217,13 @@ def check_and_reload_configs():
     if now - last_check_time < RELOAD_CHECK_INTERVAL:
         return
     last_check_time = now
-
     reload_needed = False
     if os.path.exists(ADMINS_FILE):
-        mtime = os.path.getmtime(ADMINS_FILE)
-        if mtime > last_admins_mtime:
-            logger.info("admins.json изменён")
+        if os.path.getmtime(ADMINS_FILE) > last_admins_mtime:
             reload_needed = True
     if os.path.exists(HASHTAGS_FILE):
-        mtime = os.path.getmtime(HASHTAGS_FILE)
-        if mtime > last_hashtags_mtime:
-            logger.info("hashtags.json изменён")
+        if os.path.getmtime(HASHTAGS_FILE) > last_hashtags_mtime:
             reload_needed = True
-
     if reload_needed:
         reload_configs()
 
@@ -229,79 +236,59 @@ def handle_group_hashtags(from_id, peer_id, text, message_id):
     for tag in found_tags:
         if tag in hashtags:
             for user in hashtags[tag]:
-                uid = str(user["id"])
-                if uid not in users_to_ping:
-                    users_to_ping[uid] = user
+                users_to_ping[str(user["id"])] = user
     if users_to_ping:
         mentions = " ".join(format_mention(u) for u in users_to_ping.values())
-        logger.info("Хештеги %s в беседе %s от %s -> тегаем: %s", found_tags, peer_id, from_id,
-                    ", ".join(u["name"] for u in users_to_ping.values()))
         send_message(peer_id, f"🔔 Запрос на {found_tags}\n{mentions}", reply_to=message_id)
 
-# ===== ПЕРЕПОДКЛЮЧЕНИЕ LONG POLL =====
+# ===== ПЕРЕПОДКЛЮЧЕНИЕ =====
 def create_longpoll():
     vk_session = vk_api.VkApi(token=GROUP_TOKEN)
     vk = vk_session.get_api()
-    longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
-    return vk_session, vk, longpoll
+    return vk_session, vk, VkBotLongPoll(vk_session, group_id=GROUP_ID)
 
-# ===== ОСНОВНОЙ ЦИКЛ =====
 def main():
     global vk
     vk_session, vk, longpoll = create_longpoll()
-    logger.info("Бот инициализирован. Жду сообщений...")
-
+    logger.info("Бот запущен. Ожидание...")
     while True:
         try:
             for event in longpoll.listen():
                 try:
                     check_and_reload_configs()
-
                     if event.type == VkBotEventType.MESSAGE_NEW:
                         msg = event.object.message
                         text = msg.get("text", "")
                         peer_id = msg.get("peer_id")
                         from_id = msg.get("from_id")
                         message_id = msg.get("id")
-
                         if from_id < 0:
                             continue
-
-                        if peer_id < 2000000000:          # ЛС
+                        if peer_id < 2000000000:        # ЛС
                             if handle_admin_commands(from_id, peer_id, text, message_id):
                                 continue
-                        else:                             # Беседа
+                        else:                           # Беседа
                             handle_group_hashtags(from_id, peer_id, text, message_id)
-
                 except Exception as e:
-                    logger.error("Ошибка обработки события: %s", e, exc_info=True)
-
+                    logger.error("Ошибка в событии: %s", e, exc_info=True)
         except VkApiError as api_err:
-            logger.error("Ошибка VK API: %s", api_err)
+            logger.error("VK API: %s", api_err)
             if "Permission" in str(api_err) or "Access denied" in str(api_err):
-                logger.critical("Нет прав доступа. Остановка.")
-                notify_admin("❌ Бот остановлен: ошибка доступа VK API.")
+                logger.critical("Нет прав. Завершение.")
+                notify_admin("❌ Бот остановлен (нет прав).")
                 raise
-            logger.info("Переподключение через 5 сек...")
-            notify_admin("⚠️ Ошибка VK API. Переподключение через 5 сек.")
             time.sleep(5)
-            try:
-                vk_session, vk, longpoll = create_longpoll()
-                logger.info("Переподключение успешно.")
-            except Exception as re_er:
-                logger.critical("Не удалось переподключиться: %s", re_er)
-                notify_admin("❌ Бот не смог переподключиться.")
-                raise
-
+            vk_session, vk, longpoll = create_longpoll()
+            logger.info("Переподключено после VK API ошибки.")
         except Exception as e:
-            logger.error("Критическая ошибка Long Poll: %s", e)
-            notify_admin(f"⚠️ Ошибка Long Poll: {e}. Переподключение через 5 сек.")
+            logger.error("LongPoll упал: %s", e)
+            notify_admin(f"⚠️ LongPoll ошибка: {e}")
             time.sleep(5)
             try:
                 vk_session, vk, longpoll = create_longpoll()
-                logger.info("Переподключение успешно.")
+                logger.info("Переподключено.")
             except Exception as re_er:
-                logger.critical("Не удалось переподключиться: %s", re_er)
+                logger.critical("Не могу переподключиться: %s", re_er)
                 notify_admin("❌ Бот остановлен.")
                 raise
 
