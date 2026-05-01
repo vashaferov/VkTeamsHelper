@@ -65,10 +65,8 @@ logger.debug("Текущий список администраторов: %s", A
 def load_hashtags():
     with open(HASHTAGS_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
-    # Приводим все ключи к нижнему регистру
-    normalized = {tag.lower(): users for tag, users in data.items()}
-    logger.info("Хештеги загружены и нормализованы: %d групп (ключи: %s)", len(normalized), list(normalized.keys()))
-    return normalized
+    logger.info("Хештеги загружены: %d групп", len(data))
+    return data
 
 def save_hashtags(data):
     with open(HASHTAGS_FILE, "w", encoding="utf-8") as f:
@@ -89,15 +87,7 @@ def notify_admin(message):
         except Exception as e:
             logger.error("Не удалось отправить уведомление админу: %s", e)
 
-# ===== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ =====
-def extract_mentions(text):
-    mentions = []
-    pattern = re.findall(r'\[id(\d+)\|([^\]]+)\]', text)
-    pattern2 = re.findall(r'@id(\d+)\s*\(([^)]+)\)', text)
-    for user_id, name in pattern + pattern2:
-        mentions.append({"id": int(user_id), "name": name})
-    return mentions
-
+# ===== ОТПРАВКА СООБЩЕНИЙ =====
 def send_message(peer_id, text, reply_to=None):
     try:
         kwargs = {
@@ -123,17 +113,11 @@ def handle_admin_commands(from_id, peer_id, text, message_id):
         reload_configs()
         send_message(peer_id, "✅ Конфигурация перезагружена.")
         return True
-
-    cmd_match = re.match(r'/(add|remove|list)\s+(#\w+)\s*(.*)', text, re.IGNORECASE)
-    if not cmd_match:
-        return False
-
-    action = cmd_match.group(1).lower()
-    tag = cmd_match.group(2).lower()
-    rest = cmd_match.group(3).strip()
-    logger.debug("Команда от админа %s: %s %s", from_id, action, tag)
-
-    if action == "list":
+    
+    # /list #тег
+    list_match = re.match(r'/list\s+(#\w+)', text, re.IGNORECASE)
+    if list_match:
+        tag = list_match.group(1).lower()
         if tag in hashtags and hashtags[tag]:
             names = "\n".join(f"• @id{u['id']} ({u['name']})" for u in hashtags[tag])
             response = f"📋 Участники {tag}:\n{names}"
@@ -142,43 +126,46 @@ def handle_admin_commands(from_id, peer_id, text, message_id):
         send_message(peer_id, response)
         return True
 
-    mentions = extract_mentions(rest)
-    if not mentions:
-        send_message(peer_id, "❌ Укажите хотя бы одно упоминание пользователя (вставкой ссылки через @)")
-        return True
+    # /add #тег ID Имя   или   /remove #тег ID [Имя]
+    cmd_match = re.match(r'/(add|remove)\s+(#\w+)\s+(\d{1,19})\s*(.*)', text, re.IGNORECASE)
+    if not cmd_match:
+        return False
+
+    action = cmd_match.group(1).lower()
+    tag = cmd_match.group(2).lower()
+    user_id = int(cmd_match.group(3))
+    user_name = cmd_match.group(4).strip()
+
+    logger.debug("Команда от админа %s: %s %s id=%s имя='%s'", from_id, action, tag, user_id, user_name)
 
     if action == "add":
+        if not user_name:
+            send_message(peer_id, "❌ Для добавления укажите имя после ID. Пример: /add #ок 123456789 Иван Петров")
+            return True
         if tag not in hashtags:
             hashtags[tag] = []
-        added = []
-        for m in mentions:
-            if not any(u["id"] == m["id"] for u in hashtags[tag]):
-                hashtags[tag].append(m)
-                added.append(m["name"])
-        if added:
-            save_hashtags(hashtags)
-            logger.info("Админ %s добавил к %s: %s", from_id, tag, ", ".join(added))
-            send_message(peer_id, f"✅ Добавлены к {tag}: {', '.join(added)}")
-        else:
-            send_message(peer_id, "🤷 Все уже были в списке")
+        # Проверяем, нет ли уже такого ID
+        if any(u["id"] == user_id for u in hashtags[tag]):
+            send_message(peer_id, f"ℹ️ Пользователь с ID {user_id} уже в списке {tag}")
+            return True
+        hashtags[tag].append({"id": user_id, "name": user_name})
+        save_hashtags(hashtags)
+        logger.info("Админ %s добавил в %s: %s (id=%s)", from_id, tag, user_name, user_id)
+        send_message(peer_id, f"✅ Добавлен в {tag}: {user_name} (id{user_id})")
         return True
 
     if action == "remove":
         if tag not in hashtags:
             send_message(peer_id, f"❌ Хештег {tag} не найден")
             return True
-        removed = []
-        for m in mentions:
-            before = len(hashtags[tag])
-            hashtags[tag] = [u for u in hashtags[tag] if u["id"] != m["id"]]
-            if len(hashtags[tag]) < before:
-                removed.append(m["name"])
-        if removed:
+        before = len(hashtags[tag])
+        hashtags[tag] = [u for u in hashtags[tag] if u["id"] != user_id]
+        if len(hashtags[tag]) < before:
             save_hashtags(hashtags)
-            logger.info("Админ %s удалил из %s: %s", from_id, tag, ", ".join(removed))
-            send_message(peer_id, f"🗑 Удалены из {tag}: {', '.join(removed)}")
+            logger.info("Админ %s удалил из %s пользователя с ID %s", from_id, tag, user_id)
+            send_message(peer_id, f"🗑 Удалён из {tag} пользователь с ID {user_id}")
         else:
-            send_message(peer_id, "🤷 Никого не удалили (не найдены)")
+            send_message(peer_id, f"ℹ️ Пользователь с ID {user_id} не найден в {tag}")
         return True
 
     return False
@@ -227,7 +214,6 @@ def check_and_reload_configs():
 # ===== РЕАКЦИЯ НА ХЕШТЕГИ В БЕСЕДЕ =====
 def handle_group_hashtags(from_id, peer_id, text, message_id):
     found_tags = re.findall(r'#\w+', text.lower())
-    logger.debug("Найдены теги: %s", found_tags)
     if not found_tags:
         return
     users_to_ping = {}
@@ -262,7 +248,6 @@ def main():
 
                     if event.type == VkBotEventType.MESSAGE_NEW:
                         msg = event.object.message
-                        logger.info("Получено событие MESSAGE_NEW: peer_id=%s, from_id=%s, text=%s...", msg.get("peer_id"), msg.get("from_id"), msg.get("text", "")[:50])
                         text = msg.get("text", "")
                         peer_id = msg.get("peer_id")
                         from_id = msg.get("from_id")
