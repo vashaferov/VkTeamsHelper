@@ -92,10 +92,21 @@ def send_message(peer_id, text, reply_to=None):
             "random_id": get_random_id(),
             "message": text,
         }
-        if reply_to:
-            kwargs["reply_to"] = reply_to
+        
+        if reply_to and int(reply_to) > 0:
+            # Для личных сообщений (peer_id < 2e9) используем reply_to
+            if peer_id < 2000000000:
+                kwargs["reply_to"] = reply_to
+            else:
+                # Для бесед используем forward с is_reply
+                kwargs["forward"] = json.dumps({
+                    "peer_id": peer_id,
+                    "conversation_message_ids": [reply_to],
+                    "is_reply": True
+                })
+                
         vk.messages.send(**kwargs)
-        logger.info("Отправлено в %s: %s", peer_id, text[:100])
+        logger.info("Отправлено в %s (reply_to=%s): %s", peer_id, reply_to, text[:100])
     except Exception as e:
         logger.error("Ошибка при отправке: %s", e, exc_info=True)
 
@@ -232,13 +243,18 @@ def handle_group_hashtags(from_id, peer_id, text, message_id):
     found_tags = re.findall(r'#\w+', text.lower())
     if not found_tags:
         return
+
     users_to_ping = {}
     for tag in found_tags:
         if tag in hashtags:
             for user in hashtags[tag]:
                 users_to_ping[str(user["id"])] = user
+
     if users_to_ping:
         mentions = " ".join(format_mention(u) for u in users_to_ping.values())
+        logger.info("Хештеги %s -> упоминания: %s (reply_to=%s, type=%s)",
+            found_tags, [u["name"] for u in users_to_ping.values()],
+            message_id, type(message_id))
         send_message(peer_id, f"🔔 Запрос на {found_tags}\n{mentions}", reply_to=message_id)
 
 # ===== ПЕРЕПОДКЛЮЧЕНИЕ =====
@@ -261,14 +277,25 @@ def main():
                         text = msg.get("text", "")
                         peer_id = msg.get("peer_id")
                         from_id = msg.get("from_id")
-                        message_id = msg.get("id")
+
+                        # Правильно выбираем идентификатор сообщения для ответа
+                        if peer_id < 2000000000:            # Личные сообщения
+                            message_id = msg.get("id")
+                        else:                               # Беседа
+                            message_id = msg.get("conversation_message_id")
+
+                        logger.debug("Получено сообщение: text='%s', peer_id=%s, message_id=%s",
+                                     text, peer_id, message_id)
+
                         if from_id < 0:
                             continue
+
                         if peer_id < 2000000000:        # ЛС
                             if handle_admin_commands(from_id, peer_id, text, message_id):
                                 continue
                         else:                           # Беседа
                             handle_group_hashtags(from_id, peer_id, text, message_id)
+
                 except Exception as e:
                     logger.error("Ошибка в событии: %s", e, exc_info=True)
         except VkApiError as api_err:
