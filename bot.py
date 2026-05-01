@@ -102,6 +102,15 @@ def send_message(peer_id, text, reply_to=None):
     except Exception as e:
         logger.error("Ошибка при отправке сообщения в чат %s: %s", peer_id, e, exc_info=True)
 
+# ===== ВСПОМОГАТЕЛЬНАЯ: ФОРМИРОВАНИЕ УПОМИНАНИЯ =====
+def format_mention(user):
+    uid = str(user["id"])
+    name = user["name"]
+    if uid.isdigit():
+        return f"@id{uid} ({name})"
+    else:
+        return f"@{uid} ({name})"
+
 # ===== КОМАНДЫ ДЛЯ ЛИЧНЫХ СООБЩЕНИЙ (только админы) =====
 def handle_admin_commands(from_id, peer_id, text, message_id):
     if from_id not in ADMIN_IDS:
@@ -113,45 +122,45 @@ def handle_admin_commands(from_id, peer_id, text, message_id):
         reload_configs()
         send_message(peer_id, "✅ Конфигурация перезагружена.")
         return True
-    
+
     # /list #тег
     list_match = re.match(r'/list\s+(#\w+)', text, re.IGNORECASE)
     if list_match:
         tag = list_match.group(1).lower()
         if tag in hashtags and hashtags[tag]:
-            names = "\n".join(f"• @id{u['id']} ({u['name']})" for u in hashtags[tag])
+            names = "\n".join(f"• {format_mention(u)}" for u in hashtags[tag])
             response = f"📋 Участники {tag}:\n{names}"
         else:
             response = f"ℹ️ Хештег {tag} пуст или не существует"
         send_message(peer_id, response)
         return True
 
-    # /add #тег ID Имя   или   /remove #тег ID [Имя]
-    cmd_match = re.match(r'/(add|remove)\s+(#\w+)\s+(\d{1,19})\s*(.*)', text, re.IGNORECASE)
+    # /add и /remove (ID может быть числом или screen_name: буквы, цифры, подчёркивание, точка)
+    cmd_match = re.match(r'/(add|remove)\s+(#\w+)\s+([a-zA-Z0-9_.]{5,32})\s*(.*)', text, re.IGNORECASE)
     if not cmd_match:
         return False
 
     action = cmd_match.group(1).lower()
     tag = cmd_match.group(2).lower()
-    user_id = int(cmd_match.group(3))
+    user_id = cmd_match.group(3).strip()
     user_name = cmd_match.group(4).strip()
 
     logger.debug("Команда от админа %s: %s %s id=%s имя='%s'", from_id, action, tag, user_id, user_name)
 
     if action == "add":
         if not user_name:
-            send_message(peer_id, "❌ Для добавления укажите имя после ID. Пример: /add #ок 123456789 Иван Петров")
+            send_message(peer_id, "❌ Для добавления укажите имя после ID. Пример: /add #ок username Иван Петров")
             return True
         if tag not in hashtags:
             hashtags[tag] = []
-        # Проверяем, нет ли уже такого ID
-        if any(u["id"] == user_id for u in hashtags[tag]):
+        # Проверяем, нет ли уже такого ID (сравниваем как строки)
+        if any(str(u["id"]) == user_id for u in hashtags[tag]):
             send_message(peer_id, f"ℹ️ Пользователь с ID {user_id} уже в списке {tag}")
             return True
         hashtags[tag].append({"id": user_id, "name": user_name})
         save_hashtags(hashtags)
         logger.info("Админ %s добавил в %s: %s (id=%s)", from_id, tag, user_name, user_id)
-        send_message(peer_id, f"✅ Добавлен в {tag}: {user_name} (id{user_id})")
+        send_message(peer_id, f"✅ Добавлен в {tag}: {user_name} ({user_id})")
         return True
 
     if action == "remove":
@@ -159,7 +168,7 @@ def handle_admin_commands(from_id, peer_id, text, message_id):
             send_message(peer_id, f"❌ Хештег {tag} не найден")
             return True
         before = len(hashtags[tag])
-        hashtags[tag] = [u for u in hashtags[tag] if u["id"] != user_id]
+        hashtags[tag] = [u for u in hashtags[tag] if str(u["id"]) != user_id]
         if len(hashtags[tag]) < before:
             save_hashtags(hashtags)
             logger.info("Админ %s удалил из %s пользователя с ID %s", from_id, tag, user_id)
@@ -220,9 +229,11 @@ def handle_group_hashtags(from_id, peer_id, text, message_id):
     for tag in found_tags:
         if tag in hashtags:
             for user in hashtags[tag]:
-                users_to_ping[user["id"]] = user
+                uid = str(user["id"])
+                if uid not in users_to_ping:
+                    users_to_ping[uid] = user
     if users_to_ping:
-        mentions = " ".join(f"@id{u['id']} ({u['name']})" for u in users_to_ping.values())
+        mentions = " ".join(format_mention(u) for u in users_to_ping.values())
         logger.info("Хештеги %s в беседе %s от %s -> тегаем: %s", found_tags, peer_id, from_id,
                     ", ".join(u["name"] for u in users_to_ping.values()))
         send_message(peer_id, f"🔔 Запрос на {found_tags}\n{mentions}", reply_to=message_id)
